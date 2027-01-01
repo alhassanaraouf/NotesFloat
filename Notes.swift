@@ -2,10 +2,11 @@
 import Cocoa
 import SQLite3
 
-struct NoteRef {
+struct NoteRef: Equatable {
     let id, name, folder: String
     let date: Date
     var text = ""  // full plain text, for search
+    var folded = ""  // `text` through Notes.fold
     var pinned = false  // pinned in Apple Notes
     var deleted = false  // in Recently Deleted
     var locked = false  // password-protected: only Apple Notes can open it
@@ -40,6 +41,18 @@ enum Notes {
     // the database only has iCloud/On My Mac notes; legacy IMAP/Gmail notes only appear via the AppleScript path.
     static func list() -> [NoteRef] { dbList() ?? scriptList() }
 
+    // Same, without holding up the main thread while the database is read. `done` runs on the main thread.
+    // ponytail: the AppleScript fallback (no Full Disk Access) still blocks it; NSAppleScript is main-thread only.
+    static func listLater(_ done: @escaping ([NoteRef]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let notes = dbList()
+            DispatchQueue.main.async { done(notes ?? scriptList()) }
+        }
+    }
+
+    // Case and accents removed once per note, instead of on every keystroke of a search.
+    static func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current) }
+
     static func scriptList() -> [NoteRef] {
         guard let d = run("""
             on walk(f, out)
@@ -68,8 +81,9 @@ enum Notes {
             for j in stride(from: 1, through: ids.numberOfItems, by: 1) {
                 guard let id = ids.atIndex(j)?.stringValue, seen.insert(id).inserted else { continue }
                 // ponytail: English folder name; the database path detects Recently Deleted by folder type instead.
+                let text = texts?.atIndex(j)?.stringValue ?? ""
                 out.append(NoteRef(id: id, name: names.atIndex(j)?.stringValue ?? "", folder: folder,
-                                   date: dates.atIndex(j)?.dateValue ?? .distantPast, text: texts?.atIndex(j)?.stringValue ?? "",
+                                   date: dates.atIndex(j)?.dateValue ?? .distantPast, text: text, folded: fold(text),
                                    deleted: folder == "Recently Deleted", locked: locks?.atIndex(j)?.booleanValue ?? false))
             }
         }
@@ -148,9 +162,12 @@ enum Notes {
         return u
     }()
 
-    static var textCache: [Int64: (modified: Double, text: String)] = [:]
+    static let listQueue = DispatchQueue(label: "me.raoufs.alhassan.NotesFloat.list")
+    static var textCache: [Int64: (modified: Double, text: String, folded: String)] = [:]  // touched only on `listQueue`
 
-    static func dbList() -> [NoteRef]? {
+    static func dbList() -> [NoteRef]? { listQueue.sync(execute: readList) }
+
+    private static func readList() -> [NoteRef]? {
         guard let uuid = storeUUID else { return nil }
         var out: [NoteRef] = []
         let ok = query("""
@@ -163,18 +180,19 @@ enum Notes {
             """) { st in
             let locked = sqlite3_column_int(st, 6) != 0
             let pk = sqlite3_column_int64(st, 0), modified = sqlite3_column_double(st, 2)
-            var text = ""
+            var text = "", folded = ""
             if let hit = textCache[pk], hit.modified == modified {  // decode only notes that changed
-                text = hit.text
+                (text, folded) = (hit.text, hit.folded)
             } else if !locked, let blob = sqlite3_column_blob(st, 7) {  // locked notes are encrypted
-                text = decode(Data(bytes: blob, count: Int(sqlite3_column_bytes(st, 7))))?.text ?? ""
-                textCache[pk] = (modified, text)
+                text = decode(Data(bytes: blob, count: Int(sqlite3_column_bytes(st, 7))))?.text.replacingOccurrences(of: "\u{FFFC}", with: "") ?? ""
+                folded = fold(text)
+                textCache[pk] = (modified, text, folded)
             }
             out.append(NoteRef(id: "x-coredata://\(uuid)/ICNote/p\(sqlite3_column_int64(st, 0))",
                                name: sqlite3_column_text(st, 1).map { String(cString: $0) } ?? "",
                                folder: sqlite3_column_text(st, 3).map { String(cString: $0) } ?? "",
                                date: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(st, 2)),
-                               text: text.replacingOccurrences(of: "\u{FFFC}", with: ""),
+                               text: text, folded: folded,
                                pinned: sqlite3_column_int(st, 5) != 0,
                                deleted: sqlite3_column_int(st, 4) == 1,  // folder type 1 = Recently Deleted
                                locked: locked))
@@ -416,16 +434,19 @@ enum Notes {
     static let dashed = NSTextList.MarkerFormat("–")
     static func isNumbered(_ l: NSTextList) -> Bool { l.markerFormat == numbered || l.markerFormat == .decimal }
 
-    // Numbered items whose "\t<n>.\t" marker is out of order, counting per list object (all items of one list share it).
+    // Numbered items whose "\t<n>.\t" marker is out of order. Counts lists the way html(_:) writes them, so the numbers
+    // on screen are the ones Apple Notes will show.
     static func numberFixes(_ s: NSAttributedString) -> [(range: NSRange, marker: String)] {
         let ns = s.string as NSString
-        var counters: [ObjectIdentifier: Int] = [:], fixes: [(range: NSRange, marker: String)] = []
+        var open: [(numbered: Bool, count: Int)] = [], fixes: [(range: NSRange, marker: String)] = []
         ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: [.byParagraphs, .substringNotRequired]) { _, p, _, _ in
-            guard p.location < s.length, let l = (s.attribute(.paragraphStyle, at: p.location, effectiveRange: nil) as? NSParagraphStyle)?.textLists.last,
-                  isNumbered(l) else { return }
-            let n = (counters[ObjectIdentifier(l)] ?? 0) + 1
-            counters[ObjectIdentifier(l)] = n
-            let m = markerLength(ns, p), want = "\t\(l.marker(forItemNumber: n))\t"
+            guard p.location < s.length else { return }
+            let lists = (s.attribute(.paragraphStyle, at: p.location, effectiveRange: nil) as? NSParagraphStyle)?.textLists ?? []
+            let same = zip(open, lists).prefix { $0.numbered == isNumbered($1) }.count
+            open = open.prefix(same) + lists.dropFirst(same).map { (isNumbered($0), 0) }
+            guard let l = lists.last, isNumbered(l) else { return }
+            open[open.count - 1].count += 1
+            let m = markerLength(ns, p), want = "\t\(l.marker(forItemNumber: open.last!.count))\t"
             if m > 0, ns.substring(with: NSRange(location: p.location, length: m)) != want { fixes.append((NSRange(location: p.location, length: m), want)) }
         }
         return fixes

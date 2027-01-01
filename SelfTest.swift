@@ -62,6 +62,79 @@ func runSelfTests() -> Never {
     _ = e.command(backspace)
     check(html(e) == "<div>a</div>", "⌫ right after the bullet ends the list", html(e))
 
+    for nested in [false, true] {
+        e = editor("<ul><li>asd</li></ul>")
+        e.text.setSelectedRange(NSRange(location: (e.text.string as NSString).length, length: 0))
+        _ = e.command(newline)
+        if nested { _ = e.command(tab) }
+        type(e, "a")
+        if !e.command(backspace) { e.text.deleteBackward(nil) }
+        let item = nested ? "<ul><li><br></li></ul>" : "<li><br></li>"
+        check(html(e) == "<ul><li>asd</li>\(item)</ul>", "⌫ on an item's only character keeps the bullet (nested: \(nested))", html(e))
+        type(e, "b")
+        check(html(e) == "<ul><li>asd</li>\(item.replacingOccurrences(of: "<br>", with: "b"))</ul>", "typing goes on in the same item (nested: \(nested))", html(e))
+    }
+
+    // Editing keys around list markers and headings, through the delegate calls the app makes
+    let list = "<div>top</div><ul><li>one</li><ul><li>two</li></ul><li>four</li></ul>", nums = "<ol><li>a</li><li>b</li><li>c</li></ol>"
+    let word = NSRange(location: 0, length: 0)
+    for (what, start, at, sel, keys, want) in [
+        ("⌫ at the start of a nested item moves it out a level", list, "two", word, ["deleteBackward:"], "top\n\t•\tone\n\t•\ttwo\n\t•\tfour"),
+        ("↩ on an empty nested item moves it out a level", list, "two", NSRange(location: 3, length: 0), ["insertNewline:", "insertNewline:", "x"], "top\n\t•\tone\n\t◦\ttwo\n\t•\tx\n\t•\tfour"),
+        ("⌫ at the start of an item leaves the caret there", list, "four", word, ["deleteBackward:", "x"], "top\n\t•\tone\n\t◦\ttwo\nxfour"),
+        ("⌦ before an item joins it without its bullet", list, "top", NSRange(location: 3, length: 0), ["deleteForward:"], "topone\n\t◦\ttwo\n\t•\tfour"),
+        ("⌘⌫ in an item keeps its bullet", list, "four", NSRange(location: 2, length: 0), ["deleteToBeginningOfLine:"], "top\n\t•\tone\n\t◦\ttwo\n\t•\tur"),
+        ("⌥⌫ after a number ends the item, and the next list restarts at 1", nums, "b", word, ["deleteWordBackward:"], "\t1.\ta\nb\n\t1.\tc"),
+        ("⌃⌫ on an item's only letter takes just its accent", "<ul><li>\u{e9}</li></ul>", "\u{e9}", NSRange(location: 1, length: 0), ["deleteBackwardByDecomposingPreviousCharacter:"], "\t•\te"),
+        ("⌥↩ in an item starts a new one", list, "four", NSRange(location: 2, length: 0), ["insertNewlineIgnoringFieldEditor:"], "top\n\t•\tone\n\t◦\ttwo\n\t•\tfo\n\t•\tur"),
+        ("Tab over several items nests them as one list and keeps the selection", nums, "b", NSRange(location: 0, length: 6), ["insertTab:", "x"], "\t1.\ta\n\t1.\txc"),
+        ("items nested one by one count on", nums, "b", word, ["insertTab:", "moveDown:", "insertTab:"], "\t1.\ta\n\t1.\tb\n\t2.\tc"),
+        ("⌘← stops after the bullet", list, "four", NSRange(location: 2, length: 0), ["moveToBeginningOfLine:", "x"], "top\n\t•\tone\n\t◦\ttwo\n\t•\txfour"),
+        ("← after a bullet goes to the line above", list, "four", word, ["moveLeft:", "x"], "top\n\t•\tone\n\t◦\ttwox\n\t•\tfour"),
+        ("deleting from text into an item", list, "top", NSRange(location: 1, length: 8), ["deleteBackward:"], "te\n\t◦\ttwo\n\t•\tfour"),
+        ("typing over a whole item line", list, "\t◦\ttwo\n", NSRange(location: 0, length: 7), ["x"], "top\n\t•\tone\n\t◦\txfour"),
+        ("typing over everything starts plain text", nums, "a", word, ["selectAll:", "x"], "x"),
+        ("typing after redoing a cut of everything", nums, "a", word, ["selectAll:", "delete:", "undo", "redo", "x"], "x"),
+        ("pasted lines become items", list, "four", NSRange(location: 2, length: 0), ["x\ny"], "top\n\t•\tone\n\t◦\ttwo\n\t•\tfox\n\t•\tyur"),
+        ("pasted items stay items", "<div>top</div>", "top", word, ["\t1.\tx\n\t2.\ty\n"], "\t1.\tx\n\t2.\ty\ntop"),
+        ("Markdown pasted into an item", list, "four", NSRange(location: 2, length: 0), ["md- x\n- y"], "top\n\t•\tone\n\t◦\ttwo\n\t•\tfox\n\t•\tyur"),
+        ("undoing a deleted space doesn't start a list", "<div>- x</div>", "-", NSRange(location: 1, length: 0), ["deleteForward:", "undo"], "- x"),
+    ] {
+        e = editor(start)
+        let wiring = Wiring(e), at = (e.text.string as NSString).range(of: at).location
+        e.text.setSelectedRange(NSRange(location: at + sel.location, length: sel.length))
+        for k in keys { wiring.press(k) }
+        let saved = Notes.attributed(html(e)).string
+        check(e.text.string == want && saved == want, what, "\(String(reflecting: e.text.string)), reloads as \(String(reflecting: saved))")
+    }
+    for (what, start, at, size, run) in [
+        ("text joining a heading becomes part of it", "<h1>Head</h1><div>body</div>", "body", 24.0, { $0.press("deleteBackward:") }),
+        ("a heading joining text becomes text", "<div>body</div><h1>Head</h1>", "Head", 14, { $0.press("deleteBackward:") }),
+        ("a heading made a list item becomes text", "<h1>Head</h1>", "Head", 14, { $0.e.list(.disc) }),
+    ] as [(String, String, String, CGFloat, (Wiring) -> Void)] {
+        e = editor(start)
+        let wiring = Wiring(e)
+        e.text.setSelectedRange(NSRange(location: (e.text.string as NSString).range(of: at).location, length: 0))
+        run(wiring)
+        let f = e.storage.attribute(.font, at: e.storage.length - 1, effectiveRange: nil) as? NSFont
+        check(f?.pointSize == size, what, "\(f?.pointSize ?? 0)")
+    }
+    e = editor("<div>a</div>")
+    let pasting = Wiring(e)
+    e.text.setSelectedRange(NSRange(location: 0, length: 0))
+    pasting.press("سطر\nb")
+    check((e.storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection == .rightToLeft, "every pasted line gets its direction")
+    e = editor("<div>שabc</div>")
+    let splitting = Wiring(e)
+    e.fixDirections()  // a new Editor checks all its text once
+    e.text.setSelectedRange(NSRange(location: 0, length: 1))
+    splitting.press("\n")
+    check((e.storage.attribute(.paragraphStyle, at: 1, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection == .leftToRight, "a line starting right after an edit gets its direction")
+    e = editor("<ul><li>a</li></ul>")
+    e.text.setSelectedRange(NSRange(location: 4, length: 0))
+    _ = e.command(newline); _ = e.command(newline); e.moveLine(up: true)
+    check(html(e) == "<div><br></div><ul><li>a</li></ul>", "an empty line moved above a list stays plain", html(e))
+
     e = editor()
     type(e, "1. x"); _ = e.command(newline); type(e, "y"); _ = e.command(newline); type(e, "z")
     let markers = { (e.text.string as NSString).components(separatedBy: "\n").map { $0.split(separator: "\t").first.map(String.init) ?? "" } }
@@ -136,6 +209,19 @@ func runSelfTests() -> Never {
     bounds = []; imgNote.enumerateAttribute(.attachment, in: NSRange(location: 0, length: imgNote.length)) { v, _, _ in if let a = v as? NSTextAttachment { bounds.append(a.bounds) } }
     check(bounds.map(\.size) == [NSSize(width: 400, height: 200)], "images are never enlarged past their size", "\(bounds)")
 
+    // List search: accents and case ignored in note text; a refresh keeps the selected row
+    let sw = Switcher()
+    let rows = [("a", "Crème BRÛLÉE"), ("b", "مرحبا"), ("c", "plain")].map { Item(title: "Note " + $0.0, body: $0.1, folded: Notes.fold($0.1), id: $0.0) }
+    sw.open(rows, placeholder: "", context: "")
+    for (q, want) in [("brulee", ["a"]), ("مرحبا", ["b"]), ("PLAIN", ["c"]), ("nope", [])] {
+        sw.field.stringValue = q
+        sw.filter()
+        check(sw.shown.map(\.id) == want, "searching “\(q)”", "\(sw.shown.map(\.id))")
+    }
+    sw.open(rows, placeholder: "", context: "")
+    sw.update(rows.reversed(), select: "b")
+    check(sw.selected?.id == "b", "a list refresh keeps the selection", "\(sw.selected?.id ?? "none")")
+
     // Motion leaves the model untouched (only presentation animates), so an interrupted effect can't stick
     let mv = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
     mv.wantsLayer = true
@@ -166,4 +252,34 @@ func runSelfTests() -> Never {
     if failures.isEmpty { print("ok"); exit(0) }
     print("FAILED \(failures.count):\n- " + failures.joined(separator: "\n- "))
     exit(1)
+}
+
+// The text view delegate calls of main.swift, for tests.
+private final class Wiring: NSObject, NSTextViewDelegate {
+    let e: Editor, undo = UndoManager()
+    init(_ e: Editor) {
+        self.e = e
+        super.init()
+        e.text.allowsUndo = true
+        e.text.delegate = self
+    }
+    func undoManager(for view: NSTextView) -> UndoManager? { undo }
+    func textDidChange(_ n: Notification) { e.renumber(); e.fixDirections() }
+    func textView(_ tv: NSTextView, shouldChangeTextIn r: NSRange, replacementString s: String?) -> Bool {
+        if e.undoing { return true }
+        if let t = e.blockTrigger(r, s) { e.startBlock(replacing: t.prefix, t.block); return false }
+        return !e.intercept(r, s)
+    }
+    func textView(_ tv: NSTextView, doCommandBy sel: Selector) -> Bool { e.command(sel) }
+    func textView(_ tv: NSTextView, willChangeSelectionFromCharacterRange old: NSRange, toCharacterRange new: NSRange) -> NSRange { e.selection(old, new) }
+    func textView(_ tv: NSTextView, shouldChangeTypingAttributes old: [String: Any], toAttributes new: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] { e.typing(new) }
+
+    // A key command ("moveLeft:"), "undo"/"redo", "md" + Markdown to paste, or text to type or paste.
+    func press(_ k: String) {
+        if k == "undo" { undo.undo() } else if k == "redo" { undo.redo() }
+        else if k.hasPrefix("md") { e.replace(e.text.selectedRange(), with: Notes.attributed(Notes.markdownHTML(String(k.dropFirst(2))))) }
+        else if k == "delete:" { e.text.delete(nil) }
+        else if k.hasSuffix(":") { e.text.doCommand(by: Selector(k)) }
+        else { e.text.insertText(k, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+    }
 }

@@ -6,6 +6,31 @@ the version and date, then tag.
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
+### Changed
+- **Smoother browsing (⌘P):** the notes list is read in the background instead of freezing the window as it opens,
+  and searching note contents does far less work per keystroke.
+- Switching notes no longer waits for the previous note's save to finish, and background work holds off
+  while the window or a menu is opening.
+- Typing in very long notes takes far less work per keystroke.
+
+### Fixed
+- ⌫ on a list item's only character deletes that character instead of the bullet.
+- Delete keys, cut and typing over a selection no longer break list bullets or leave them in the text.
+- ⌫ or ↩ on an empty nested item moves it out one level.
+- The caret no longer stops inside a bullet or number.
+- Tab and ⇧Tab nest every selected item and keep the selection.
+- List numbers always match what Apple Notes shows.
+- Pasting lines, lists or Markdown into a list makes proper items.
+- Joining a heading with text gives one consistent style.
+- Undo no longer triggers Markdown shortcuts.
+- The highlight in ⌘K and ⌘P no longer jumps to the row under a mouse that isn't moving.
+- The notes list keeps its selection and scroll position when it refreshes; a note you just edited moves to the
+  top at once and keeps its pin icon.
+- Opening a menu from ⌘K, or showing the window while it's fading out, no longer cuts the animation short.
+- Changing the theme recolors notes that were already prepared in the background.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added
