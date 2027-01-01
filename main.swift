@@ -37,7 +37,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     var noteCache: [NoteRef] = []
     var browseToken: UUID?
     var dirty = false  // typed since the last save was queued
-    var inFlight = 0  // saves queued but not finished
+    var saving: [String] = []  // notes whose saves are queued but not finished
     let saver = Saver()
     let hud = HUD()
     var checklist: Bool?  // nil = couldn't read Notes' database
@@ -452,6 +452,8 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         text.selectedTextAttributes = [.backgroundColor: t.accent.withAlphaComponent(0.3)]
         text.linkTextAttributes = [.foregroundColor: t.accent, .underlineStyle: NSUnderlineStyle.single.rawValue, .cursor: NSCursor.pointingHand]
         text.typingAttributes[.foregroundColor] = t.text
+        ready = [:]  // prepared in the old theme's text color
+        readyOrder = []
         if let c = cur, !hard { reopenInPlace(c.id) }  // re-render existing text in the theme's colors
     }
 
@@ -467,6 +469,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     func togglePanel() { panel.isKeyWindow || popupOpen ? hide() : show() }
 
     func show() {
+        lastInput = Date()  // background conversions wait until the window has faded in
         if let c = cur {
             if !panel.isVisible { verifyLater(c.id); DispatchQueue.main.async { [weak self] in self?.warmUp() } }  // show at once; verify and warm in the background
         } else {
@@ -490,8 +493,10 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         hiding = true
         if let content = panel.contentView { Motion.pop(content, scale: 0.98, duration: 0.12, out: true) }
         Motion.animate(0.12, { panel.animator().alphaValue = 0 }) { [self] in
+            guard hiding else { return }  // shown again mid-fade: leave its animation alone
             if let content = panel.contentView { Motion.settle(content) }
-            if hiding { panel.orderOut(nil); panel.alphaValue = 1 }  // unless shown again mid-fade
+            panel.orderOut(nil)
+            panel.alphaValue = 1
         }
     }
 
@@ -508,6 +513,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
 
     func present(_ items: [Item], placeholder: String, rowHeight: CGFloat = 34, kind: String = "", hints: String = Switcher.defaultHints,
                  onEmpty: ((String) -> Void)? = nil) {
+        lastInput = Date()  // background conversions wait until the card has faded in
         popupKind = kind
         browseToken = nil
         switcher.rowMenu = kind == "notes" ? { [unowned self] item in
@@ -549,8 +555,10 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         panel.makeFirstResponder(text)
         Motion.pop(popupView, scale: 0.98, duration: 0.1, out: true)
         Motion.animate(0.1, { popupView.animator().alphaValue = 0 }) { [self] in
+            guard !popupOpen else { return }  // reopened mid-fade (e.g. ⌘K › sub-menu): leave its animation alone
             Motion.settle(popupView)
-            if !popupOpen { popupView.isHidden = true; popupView.alphaValue = 1 }  // unless reopened mid-fade
+            popupView.isHidden = true
+            popupView.alphaValue = 1
         }
     }
 
@@ -585,7 +593,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
                 Item(title: n.name,
                      subtitle: (n.id == cur?.id ? "Open now  ·  " : "") + (n.locked ? "Locked  ·  " : "")
                         + "\(n.folder)  ·  \(rel.localizedString(for: n.date, relativeTo: Date()))",
-                     icon: n.locked ? "lock.fill" : p.contains(n.id) ? "pin.fill" : "note.text", body: n.text, id: n.id) {
+                     icon: n.locked ? "lock.fill" : p.contains(n.id) ? "pin.fill" : "note.text", body: n.text, folded: n.folded, id: n.id) {
                     let query = self.switcher.field.stringValue
                     if self.open(n.id) { self.jump(to: query) }
                 }
@@ -599,22 +607,28 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         if let select { switcher.select(id: select) }
         let token = UUID()
         browseToken = token
-        DispatchQueue.main.async { [self] in
-            noteCache = Notes.list()
+        Notes.listLater { [self] fresh in
+            let before = noteCache
+            merge(fresh)
             warmUp()
-            if popupOpen, browseToken == token {
-                let keep = switcher.selected?.id
-                switcher.update(make(noteCache))
-                if let keep { switcher.select(id: keep) }
-            }
+            if popupOpen, browseToken == token, noteCache != before { switcher.update(make(noteCache), select: switcher.selected?.id) }
         }
+    }
+
+    // Notes' database lags behind our own saves: keep our newer version of a note until it catches up, so an
+    // edited note doesn't jump back down the list.
+    func merge(_ fresh: [NoteRef]) {
+        let old = Dictionary(noteCache.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        noteCache = fresh.map { n in
+            guard let o = old[n.id], o.deleted == n.deleted, o.date > n.date.addingTimeInterval(1) else { return n }
+            return o
+        }.sorted { $0.date > $1.date }
     }
 
     // After an action from the list: rebuild it in place and keep (or move) the selection.
     func refreshList(select id: String?) {
         guard popupOpen, popupKind == "notes", let make = browseMake else { return }
-        switcher.update(make(noteCache))
-        if let id { switcher.select(id: id) }
+        switcher.update(make(noteCache), select: id)
     }
 
     func deletedMenu() { browse(deleted: true) }
@@ -648,7 +662,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
                 if Notes.move(id, to: f.id) {
                     if let i = self.noteCache.firstIndex(where: { $0.id == id }) {
                         let n = self.noteCache[i]
-                        self.noteCache[i] = NoteRef(id: n.id, name: n.name, folder: f.name, date: n.date, text: n.text, pinned: n.pinned, locked: n.locked)
+                        self.noteCache[i] = NoteRef(id: n.id, name: n.name, folder: f.name, date: n.date, text: n.text, folded: n.folded, pinned: n.pinned, locked: n.locked)
                     }
                     self.toast.show("Moved to \(f.name)", "folder")
                 } else {
@@ -663,7 +677,11 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
 
     @discardableResult
     func open(_ id: String, selectTitle: Bool = false, record: Bool = true) -> Bool {
-        save(wait: true)  // never load while our own write to it may still be in flight
+        save()
+        if saving.contains(id) {  // never load while our own write to it may still be in flight (other notes needn't wait)
+            saver.flush()
+            forget(id)
+        }
         let cached = ready[id].flatMap { r in
             Notes.dbModDate(id).map { Notes.fresh($0, r.body.date) } ?? true ? r : nil  // database says it changed → reload
         }
@@ -721,7 +739,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let date = Notes.eventModDate(id) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, let c = cur, c.id == id, date != c.date, !dirty, inFlight == 0 else { return }
+                guard let self, let c = cur, c.id == id, date != c.date, !dirty, !saving.contains(id) else { return }
                 forget(id)
                 reopenInPlace(id)
             }
@@ -768,7 +786,13 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     var lastInput = Date.distantPast  // typing, keys or scrolling in the window: warm-up waits for a quiet moment
     func warmUp() {
         guard Notes.canReadDB else { return }  // without the database, preparing can't check attachments safely
-        if noteCache.isEmpty { noteCache = Notes.list() }
+        if noteCache.isEmpty {  // the first read decodes every note: off the main thread
+            return Notes.listLater { [weak self] fresh in
+                guard let self, !fresh.isEmpty else { return }
+                merge(fresh)
+                warmUp()
+            }
+        }
         let pinned = Set(pins).union(noteCache.filter(\.pinned).map(\.id))
         let candidates = noteCache.filter { !$0.deleted && !$0.locked && !recentlyDeleted.contains($0.id) }
         let order = candidates.filter { pinned.contains($0.id) } + candidates.filter { !pinned.contains($0.id) }
@@ -846,7 +870,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
 
     // Copies Apple Notes' own HTML (keeps its formatting), so only notes that HTML fully describes can be duplicated.
     func duplicate(_ id: String) {
-        if id == cur?.id { save(wait: true) }
+        if id == cur?.id { save(wait: true) } else if saving.contains(id) { saver.flush() }
         guard let n = Notes.load(id) else { return toast.show("Couldn't read the note", "exclamationmark.triangle.fill", .systemRed) }
         let r = risk(n, id)
         if n.locked { return toast.show("Locked notes can only be duplicated in Apple Notes", "lock.fill", .systemOrange) }
@@ -1046,6 +1070,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     func liveTitle() {
         let first = (text.string.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
         name = first.isEmpty ? "New Note" : first
+        guard titleLabel.stringValue != name else { return }  // setting it re-lays out the toolbar: not on every keystroke
         panel.title = name
         titleLabel.stringValue = name
     }
@@ -1091,7 +1116,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     // ponytail: edits Notes hasn't written to disk yet wait for the next write; focusing the window (force) asks anyway.
     var lastPolledDB: Double?
     func syncFromNotes(force: Bool = false) {
-        guard panel.isVisible, !popupOpen, !dirty, inFlight == 0, let c = cur else { return }
+        guard panel.isVisible, !popupOpen, !dirty, let c = cur, !saving.contains(c.id) else { return }
         if !force, let db = Notes.dbModDate(c.id) {
             if db == lastPolledDB { return }
             lastPolledDB = db
@@ -1103,7 +1128,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let date = Notes.eventModDate(id) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, let c = cur, c.id == id, date != c.date, !dirty, inFlight == 0, !popupOpen else { return }
+                guard let self, let c = cur, c.id == id, date != c.date, !dirty, !saving.contains(id), !popupOpen else { return }
                 forget(id)
                 reopenInPlace(id)
                 toast.show("Updated from Apple Notes", "arrow.triangle.2.circlepath")
@@ -1116,29 +1141,31 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         timer?.invalidate()
         guard let c = cur, !readOnly else { if wait { saver.flush() }; return }
         let html = Notes.html(text.attributedString())
-        guard html != lastHTML else { if wait { saver.flush() }; return }
+        guard html != lastHTML else { dirty = false; if wait { saver.flush() }; return }
         lastHTML = html
         dirty = false
-        inFlight += 1
-        saver.save(c.id, html, wait: wait) { [weak self] r in self?.saved(c.id, html, r) }
+        saving.append(c.id)
+        let shown = NSAttributedString(attributedString: text.attributedString()), theme = Theme.current.id
+        saver.save(c.id, html, wait: wait) { [weak self] r in self?.saved(c.id, html, r, shown: theme == Theme.current.id ? shown : nil) }
     }
 
-    func saved(_ id: String, _ html: String, _ r: Saver.Result) {
-        inFlight -= 1
+    // `shown`: the text as it was when saved, so the ready copy needs no HTML conversion (~3–20 ms, on the main thread).
+    func saved(_ id: String, _ html: String, _ r: Saver.Result, shown: NSAttributedString? = nil) {
+        if let i = saving.firstIndex(of: id) { saving.remove(at: i) }
         switch r {
         case .saved(let date):
-            stored(id, date, html: html)
+            stored(id, date, html, shown)
         case .conflict:
             // ponytail: edited elsewhere since we loaded; Notes wins and typing since the last save is dropped.
+            forget(id)
             guard cur?.id == id else { return toast.show("A note changed in Apple Notes before it saved — kept that version", "arrow.triangle.2.circlepath", .systemOrange) }
             cur = nil
-            forget(id)
             open(id, record: false)
             toast.show("Updated from Apple Notes", "arrow.triangle.2.circlepath")
         case .failed:  // raw events can't start Notes; AppleScript can
             if Notes.save(id, html), let date = Notes.modDate(id) {
                 saver.expect(id, date)
-                stored(id, date, html: html)
+                stored(id, date, html, shown)
             } else {
                 if cur?.id == id { lastHTML = "" }  // retry on the next save
                 toast.show("Couldn't save — is Apple Notes running?", "exclamationmark.triangle.fill", .systemRed)
@@ -1146,15 +1173,16 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         }
     }
 
-    func stored(_ id: String, _ date: Date, html: String? = nil) {
+    func stored(_ id: String, _ date: Date, _ html: String, _ shown: NSAttributedString?) {
         markWritten(id, date)
         if cur?.id == id { cur = (id, date) }
-        if let html, let r = ready[id] {  // the saved version is what a later switch back should show
-            let text = id == cur?.id && !dirty ? NSAttributedString(attributedString: self.text.attributedString()) : Notes.attributed(html)
-            remember(id, NoteBody(name: r.body.name, date: date, attachments: r.body.attachments, locked: false, html: html), text)
-        } else if html == nil { forget(id) }
-        if let i = noteCache.firstIndex(where: { $0.id == id }) {
-            noteCache[i] = NoteRef(id: id, name: id == cur?.id ? name : noteCache[i].name, folder: noteCache[i].folder, date: date)
+        if let shown, let r = ready[id] {  // the saved version is what a later switch back should show
+            remember(id, NoteBody(name: r.body.name, date: date, attachments: r.body.attachments, locked: false, html: html), shown)
+        } else { forget(id) }
+        if let i = noteCache.firstIndex(where: { $0.id == id }) {  // most recently edited goes first, like Apple Notes
+            let n = noteCache.remove(at: i), text = shown?.string ?? n.text
+            noteCache.insert(NoteRef(id: id, name: id == cur?.id ? name : n.name, folder: n.folder, date: date, text: text,
+                                     folded: shown == nil ? n.folded : Notes.fold(text), pinned: n.pinned, deleted: n.deleted, locked: n.locked), at: 0)
         }
     }
 
@@ -1185,12 +1213,12 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
             let st = text.textStorage!
             let add = (st.length > 0 && !st.string.hasSuffix("\n") ? "\n" : "") + snippet
             let end = NSRange(location: st.length, length: 0)
-            guard text.shouldChangeText(in: end, replacementString: add) else { return }
-            st.replaceCharacters(in: end, with: NSAttributedString(string: add, attributes: [.font: body, .foregroundColor: Theme.current.text, .paragraphStyle: Notes.paragraph]))
-            text.didChangeText()
+            let plain = NSAttributedString(string: add, attributes: [.font: body, .foregroundColor: Theme.current.text, .paragraphStyle: Notes.paragraph])
+            guard editor.put(plain, in: end, select: text.selectedRange()) else { return }
             save()
             return say("Added to “\(name)”", "tray.and.arrow.down.fill", .controlAccentColor)
         }
+        if saving.contains(id) { saver.flush() }  // read it with our last edits in
         guard let n = Notes.load(id) else {
             d.removeObject(forKey: "captureNoteID")  // probably deleted
             return say("Couldn't find the capture note — choose one with ⌘K", "exclamationmark.triangle.fill", .systemRed)
@@ -1199,7 +1227,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         guard !r.hard, !r.soft else { return say("Can't add to “\(n.name)”: it has content NotesFloat can't keep", "lock.fill", .systemOrange) }
         let html = n.html + snippet.components(separatedBy: "\n").map { $0.isEmpty ? "<div><br></div>" : "<div>\(Notes.esc($0))</div>" }.joined()
         saver.expect(id, n.date)
-        inFlight += 1
+        saving.append(id)
         saver.save(id, html) { [weak self] result in
             self?.saved(id, html, result)
             if case .saved = result { say("Added to “\(n.name)”", "tray.and.arrow.down.fill", .controlAccentColor) }
@@ -1220,7 +1248,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     // MARK: editing (behaviour lives in Editor; the app only gates it on `editable`)
 
     func textView(_ tv: NSTextView, shouldChangeTextIn r: NSRange, replacementString s: String?) -> Bool {
-        guard editable else { return true }
+        guard editable, !editor.undoing else { return true }
         if let t = editor.blockTrigger(r, s) {  // "- " "1. " "# " … at a line start
             DispatchQueue.main.async { [self] in editor.startBlock(replacing: t.prefix, t.block) }  // after this keystroke settles
             return false
@@ -1228,8 +1256,12 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         if let s, Editor.inlineTriggers.contains(s), r.length == 0 {  // a typed closing marker: **…** _…_ `…` [..](..)
             DispatchQueue.main.async { [self] in editor.inlineShortcut() }  // runs once the character is in
         }
-        return true
+        return !editor.intercept(r, s)
     }
+
+    func textView(_ tv: NSTextView, willChangeSelectionFromCharacterRange old: NSRange, toCharacterRange new: NSRange) -> NSRange { editor.selection(old, new) }
+
+    func textView(_ tv: NSTextView, shouldChangeTypingAttributes old: [String: Any], toAttributes new: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] { editor.typing(new) }
 
     func textView(_ tv: NSTextView, doCommandBy sel: Selector) -> Bool { editable && editor.command(sel) }
 
@@ -1240,11 +1272,7 @@ final class App: NSObject, NSApplicationDelegate, NSTextViewDelegate {
             return
         }
         let formatted = Notes.attributed(Notes.markdownHTML(md))
-        let r = text.selectedRange()
-        guard text.shouldChangeText(in: r, replacementString: formatted.string) else { return }
-        text.textStorage!.replaceCharacters(in: r, with: formatted)
-        text.didChangeText()
-        text.setSelectedRange(NSRange(location: r.location + formatted.length, length: 0))
+        editor.replace(text.selectedRange(), with: formatted)
         text.scrollRangeToVisible(text.selectedRange())
         toast.show("Pasted Markdown as formatting · ⌥⌘V pastes plain", "text.badge.checkmark")
     }

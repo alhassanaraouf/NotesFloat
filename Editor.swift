@@ -8,10 +8,169 @@ final class Editor {
     let body = NSFont.systemFont(ofSize: 14)
     var textColor: () -> NSColor = { .textColor }
     private var renumbering = false
+    private var own = false  // an edit of ours is under way
+    var undoing: Bool { text.undoManager?.isUndoing == true || text.undoManager?.isRedoing == true }
 
-    init(_ text: NSTextView) { self.text = text }
+    private var edited: NSRange?  // covers what changed since the last fixDirections
+    private var recount = true  // lines or markers may have changed since the last renumber
+    private var withinLine = false  // `intercept` saw that the change about to be made can't do that
+
+    init(_ text: NSTextView) {
+        self.text = text
+        edited = NSRange(location: 0, length: storage.length)
+        NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil) { [weak self] n in
+            guard let self, let st = n.object as? NSTextStorage else { return }
+            if !withinLine { recount = true }
+            withinLine = false
+            let new = st.editedRange, old = edited ?? new
+            let from = min(old.location, new.location)  // an earlier change may have moved by up to this one's growth
+            edited = NSRange(location: from, length: max(NSMaxRange(old) + max(0, st.changeInLength), NSMaxRange(new)) - from)
+        }
+    }
 
     var storage: NSTextStorage { text.textStorage! }
+
+    // One undoable edit of our own, caret or selection included; `intercept` leaves these alone.
+    @discardableResult
+    func put(_ s: NSAttributedString, in r: NSRange, select: NSRange) -> Bool {
+        let outer = own
+        own = true
+        defer { own = outer }
+        guard text.shouldChangeText(in: r, replacementString: s.string) else { return false }
+        storage.replaceCharacters(in: r, with: s)
+        text.setSelectedRange(select)  // before didChangeText, so renumbering shifts it along
+        text.didChangeText()
+        text.typingAttributes = typing(text.typingAttributes)
+        return true
+    }
+
+    // MARK: keeping markers whole
+
+    private func para(_ loc: Int) -> NSRange { (text.string as NSString).paragraphRange(for: NSRange(location: loc, length: 0)) }
+
+    // Where the text of the line at `loc` starts: after its marker, if it's a list item.
+    private func textStart(_ loc: Int) -> Int { listItem(at: loc).map { $0.para.location + $0.marker } ?? para(loc).location }
+
+    private func font(_ s: NSAttributedString, _ loc: Int) -> NSFont? { loc < s.length ? s.attribute(.font, at: loc, effectiveRange: nil) as? NSFont : nil }
+    private func isHeading(_ f: NSFont?) -> Bool { (f?.pointSize ?? 0) >= 15.5 }
+
+    // Every change AppKit is about to make (typing, all delete keys, cut, paste) passes here first. One that would cut
+    // into a marker, join lines around one or leave a list line without one is made by `replace` instead: returns true.
+    func intercept(_ r: NSRange, _ s: String?) -> Bool {
+        withinLine = false
+        guard !own, !undoing, let s, !text.hasMarkedText() else { return false }
+        let end = NSMaxRange(r), a = para(r.location), b = para(end), start = textStart(r.location)
+        if s.isEmpty, r.location == a.location, end == b.location {  // whole lines go, markers and all
+            return end == storage.length && r.length > 0 && put(NSAttributedString(), in: r, select: NSRange(location: r.location, length: 0))
+        }
+        let inList = listItem(at: r.location) != nil
+        let joins = a.location != b.location && (inList || listItem(at: end) != nil || font(storage, a.location)?.pointSize != font(storage, b.location)?.pointSize)
+        let leaks = !inList && !s.isEmpty && (text.typingAttributes[.paragraphStyle] as? NSParagraphStyle)?.headIndent ?? 0 > 0  // a list's style, past its end
+        guard r.location < start || joins || leaks || inList && s.rangeOfCharacter(from: .newlines) != nil || s.range(of: Editor.copiedItem, options: .regularExpression) != nil
+        else {
+            withinLine = a.location == b.location && s.rangeOfCharacter(from: .newlines) == nil
+            return false
+        }
+        replace(r, with: lines(s, at: r.location))
+        return true
+    }
+
+    private static let copiedItem = #"(?m)^\t([•◦▪–]|\d+\.)\t"#  // a list item copied as plain text
+
+    // Plain text as lines to insert at `loc`: copied items stay items, and other new lines in a list become items of it.
+    private func lines(_ s: String, at loc: Int) -> NSAttributedString {
+        var attrs = typing(text.typingAttributes)
+        let li = listItem(at: loc), base = li.flatMap { storage.attribute(.paragraphStyle, at: $0.para.location, effectiveRange: nil) as? NSParagraphStyle }
+        let plain = base ?? attrs[.paragraphStyle] as? NSParagraphStyle ?? Notes.paragraph
+        let out = NSMutableAttributedString()
+        for (i, line) in s.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: CharacterSet(charactersIn: "\n\r\u{2029}")).enumerated() {
+            if i > 0 { out.append(NSAttributedString(string: "\n", attributes: attrs)) }
+            attrs[.paragraphStyle] = plain
+            var line = line
+            if line.range(of: Editor.copiedItem, options: .regularExpression) != nil {
+                let mark = line.dropFirst().first!, depth = mark == "◦" ? 2 : mark == "▪" ? 3 : 1
+                let ps = plain.mutableCopy() as! NSMutableParagraphStyle
+                Editor.indent(ps, (1...depth).map { Editor.listLevel(mark == "–" ? Notes.dashed : mark.isNumber ? Notes.numbered : .disc, depth: $0) })
+                attrs[.paragraphStyle] = ps
+                if isHeading(attrs[.font] as? NSFont) { attrs[.font] = body }
+            } else if i > 0, let li {
+                line = "\t\(li.list.marker(forItemNumber: 1))\t" + line  // renumber() counts it
+            }
+            out.append(NSAttributedString(string: line, attributes: attrs))
+        }
+        return out
+    }
+
+    // Replaces `r` with `new`, keeping markers whole. The line `r` starts in stays what it is (list item, heading, body):
+    // text joining it, from `new` or from the line `r` ends in, loses its own marker and block style.
+    func replace(_ r: NSRange, with new: NSAttributedString) {
+        let all = r.length > 0 && r.length == storage.length && text.selectedRange() == r  // ⌘A: the first marker goes too
+        let p = para(r.location), start = all ? 0 : textStart(r.location)
+        var from = max(r.location, start)
+        let to = r.length == 0 ? from : max(from, NSMaxRange(r), textStart(NSMaxRange(r)))
+        let tail = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: NSRange(location: to, length: NSMaxRange(para(to)) - to)))
+        let out = NSMutableAttributedString(attributedString: new), ns = new.string as NSString
+        let first = ns.paragraphRange(for: NSRange(location: 0, length: 0)), last = ns.paragraphRange(for: NSRange(location: ns.length, length: 0))
+        let style = { (s: NSAttributedString, loc: Int) in loc < s.length ? s.attribute(.paragraphStyle, at: loc, effectiveRange: nil) as? NSParagraphStyle : nil }
+        let inList = !all && listItem(at: r.location) != nil
+        let line = (style(storage, p.location) ?? text.typingAttributes[.paragraphStyle] as? NSParagraphStyle ?? Notes.paragraph).mutableCopy() as! NSMutableParagraphStyle
+        if !inList { Editor.indent(line, []) }
+        let newItem = style(new, 0)?.textLists.isEmpty == false && Notes.markerLength(ns, first) > 0
+        let lead = from > start ? font(storage, start) : inList ? body : nil  // the font that decides what the line is; nil: what comes first
+        var end = (style: line as NSParagraphStyle, font: lead ?? font(new, 0))  // what the tail joins
+        if newItem && from == start {  // pasted items replace an empty start of line, marker included
+            from = all ? 0 : p.location
+            end = (style(new, 0)!, body)
+        } else {
+            if newItem { out.deleteCharacters(in: NSRange(location: 0, length: Notes.markerLength(ns, first))) }
+            join(out, NSRange(location: 0, length: first.length - (ns.length - out.length)), line, lead)
+        }
+        if NSMaxRange(first) < ns.length || ns.length > 0 && last.length == 0 {  // `new` has several lines: the tail joins its last one
+            let plain = line.mutableCopy() as! NSMutableParagraphStyle
+            Editor.indent(plain, [])
+            end = last.length > 0 ? (style(new, last.location) ?? plain, font(new, last.location)) : (plain, font(new, ns.length - 1))
+        }
+        join(tail, NSRange(location: 0, length: tail.length), end.style, end.font)
+        let caret = NSRange(location: from + out.length, length: 0)
+        out.append(tail)
+        put(out, in: NSRange(location: from, length: to + tail.length - from), select: caret)
+    }
+
+    // Makes `r` of `s` part of a line: its paragraph style, and heading-sized text only if the line is a heading.
+    private func join(_ s: NSMutableAttributedString, _ r: NSRange, _ style: NSParagraphStyle, _ line: NSFont?) {
+        s.addAttribute(.paragraphStyle, value: style, range: r)
+        guard let line else { return }
+        s.enumerateAttribute(.font, in: r) { v, sub, _ in
+            guard let f = v as? NSFont, !f.isFixedPitch, isHeading(f) || isHeading(line), f.pointSize != line.pointSize else { return }
+            let to = NSFont.systemFont(ofSize: isHeading(line) ? line.pointSize : body.pointSize, weight: isHeading(line) ? .bold : .regular)
+            let italic = NSFontManager.shared.traits(of: f).contains(.italicFontMask)
+            s.addAttribute(.font, value: italic ? NSFontManager.shared.convert(to, toHaveTrait: .italicFontMask) : to, range: sub)
+        }
+    }
+
+    // The caret and the ends of a selection never rest inside a marker.
+    func selection(_ old: NSRange, _ new: NSRange) -> NSRange {
+        var a = new.location, z = NSMaxRange(new)
+        guard z <= storage.length, new.length < storage.length || new.length == 0 else { return new }
+        let p = para(a).location, start = textStart(a)
+        if new.length == 0 || z < start { return NSRange(location: max(a, start), length: 0) }
+        if a < start {
+            if a == start - 1, old.location == start { a = p > 0 ? p - 1 : start }  // ⇧← goes on to the line above
+            else if a > p || z == NSMaxRange(old) { a = start }  // but whole lines (triple-click) keep theirs
+        }
+        let q = para(z).location
+        if z > q, z < textStart(z) { z = z > NSMaxRange(old) ? textStart(z) : q }
+        return NSRange(location: a, length: max(0, z - a))
+    }
+
+    // Typing attributes for the caret: an empty last line has no marker, so it can't inherit the list above it.
+    func typing(_ attrs: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] {
+        guard let old = attrs[.paragraphStyle] as? NSParagraphStyle, old.headIndent > 0 || !old.textLists.isEmpty,
+              listItem(at: min(text.selectedRange().location, storage.length)) == nil else { return attrs }
+        let ps = old.mutableCopy() as! NSMutableParagraphStyle
+        Editor.indent(ps, [])
+        return attrs.merging([.paragraphStyle: ps]) { $1 }
+    }
 
     // MARK: lists
 
@@ -161,87 +320,113 @@ final class Editor {
                 Editor.indent(ps, [newList])
                 c.insert(NSAttributedString(string: "\t\(newList.marker(forItemNumber: i + 1))\t", attributes: attrs), at: 0)
             }
-            c.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: c.length))
+            join(c, NSRange(location: 0, length: c.length), ps, off ? nil : body)  // Apple Notes has no headings in lists
             out.append(c)
         }
-        guard text.shouldChangeText(in: pr, replacementString: out.string) else { return }
-        storage.replaceCharacters(in: pr, with: out)
-        text.didChangeText()
-        text.setSelectedRange(NSRange(location: pr.location + out.length - (out.string.hasSuffix("\n") ? 1 : 0), length: 0))
+        let sel = text.selectedRange(), toEnd = old.length - (sel.location - pr.location)
+        let end = out.length - (out.string.hasSuffix("\n") ? 1 : 0)
+        put(out, in: pr, select: NSRange(location: pr.location + (sel.length > 0 ? end : min(end, max(0, out.length - toEnd))), length: 0))
     }
 
-    // Tab / ⇧Tab anywhere in a list item changes its nesting, like Apple Notes.
-    func nest(_ li: (para: NSRange, marker: Int, list: NSTextList), deeper: Bool) {
-        let ps = (storage.attribute(.paragraphStyle, at: li.para.location, effectiveRange: nil) as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
-        var lists = ps.textLists
-        if deeper { guard lists.count < 6 else { return }; lists.append(Editor.listLevel(li.list.markerFormat, depth: lists.count + 1)) }
-        else { guard lists.count > 1 else { return }; lists.removeLast() }
-        Editor.indent(ps, lists)
-        let contentStart = li.para.location + li.marker
-        let content = storage.attributedSubstring(from: NSRange(location: contentStart, length: NSMaxRange(li.para) - contentStart))
-        let marker = "\t\(lists.last!.marker(forItemNumber: 1))\t"
-        let out = NSMutableAttributedString(string: marker, attributes: content.length > 0 ? content.attributes(at: 0, effectiveRange: nil) : text.typingAttributes)
-        out.append(content)
-        out.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: out.length))
-        let caret = text.selectedRange().location - contentStart
-        guard text.shouldChangeText(in: li.para, replacementString: out.string) else { return }
-        storage.replaceCharacters(in: li.para, with: out)
-        text.didChangeText()
-        text.setSelectedRange(NSRange(location: li.para.location + (marker as NSString).length + max(0, caret), length: 0))
+    // Tab / ⇧Tab anywhere in a list item, or over several, changes their nesting, like Apple Notes. False if none is selected.
+    func nest(deeper: Bool) -> Bool {
+        let sel = text.selectedRange(), pr = (text.string as NSString).paragraphRange(for: sel), out = NSMutableAttributedString()
+        var start = sel.location, end = NSMaxRange(sel), found = false
+        (text.string as NSString).enumerateSubstrings(in: pr, options: [.byParagraphs, .substringNotRequired]) { [self] _, _, e, _ in
+            let item = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: e))
+            defer { out.append(item) }
+            guard let li = listItem(at: e.location) else { return }
+            found = true
+            let ps = (storage.attribute(.paragraphStyle, at: e.location, effectiveRange: nil) as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
+            var lists = ps.textLists
+            guard deeper ? lists.count < 6 : lists.count > 1 else { return }
+            if deeper { lists.append(Editor.listLevel(li.list.markerFormat, depth: lists.count + 1)) } else { lists.removeLast() }
+            Editor.indent(ps, lists)
+            let marker = "\t\(lists.last!.marker(forItemNumber: 1))\t"
+            item.replaceCharacters(in: NSRange(location: 0, length: li.marker), with: marker)
+            item.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: item.length))
+            let longer = (marker as NSString).length - li.marker
+            if e.location < sel.location { start += longer }
+            end += longer
+        }
+        if found { put(out, in: pr, select: NSRange(location: start, length: end - start)) }
+        return found
     }
 
-    // Direction follows each paragraph's first letter (see Notes.setDirections); re-check the edited paragraphs.
+    // Direction follows each paragraph's first letter (see Notes.setDirections); re-check the changed ones (undo and
+    // pasting change lines away from the caret).
     // Attribute-only and display-only, so it skips undo registration.
     func fixDirections() {
-        Notes.setDirections(storage, in: text.selectedRange())
+        guard let r = edited else { return }
+        let from = min(r.location, storage.length), to = min(NSMaxRange(r) + 1, storage.length)  // + 1: a line may now start right after it
+        Notes.setDirections(storage, in: NSRange(location: from, length: to - from))
+        edited = nil  // after it, as it edits attributes itself
     }
 
     // Numbers are text, so recount every numbered list after an edit: moving, adding or deleting items keeps 1, 2, 3.
-    // Each list is one NSTextList object (shared by its items), which is how items are grouped.
     func renumber() {
-        guard !renumbering else { return }  // our own edits re-trigger textDidChange
+        guard recount, !renumbering, !undoing else { return }  // our own edits re-trigger textDidChange
         renumbering = true
-        defer { renumbering = false }
+        defer { renumbering = false; recount = false }
         let fixes = Notes.numberFixes(storage)
         guard !fixes.isEmpty else { return }
         var sel = text.selectedRange()
         for f in fixes.reversed() {
-            guard text.shouldChangeText(in: f.range, replacementString: f.marker) else { continue }
-            storage.replaceCharacters(in: f.range, with: NSAttributedString(string: f.marker, attributes: storage.attributes(at: f.range.location, effectiveRange: nil)))
-            text.didChangeText()
-            if f.range.location < sel.location { sel.location += (f.marker as NSString).length - f.range.length }
+            let longer = (f.marker as NSString).length - f.range.length
+            if f.range.location < sel.location { sel.location += longer } else if f.range.location < NSMaxRange(sel) { sel.length += longer }
+            put(NSAttributedString(string: f.marker, attributes: storage.attributes(at: f.range.location, effectiveRange: nil)), in: f.range, select: sel)
         }
-        text.setSelectedRange(sel)
     }
 
-    // ↩ continues a list, ↩ on an empty item or ⌫ right after the bullet ends it, Tab / ⇧Tab nest;
+    // ↩ continues a list; ↩ on an empty item or a backward delete right after the marker moves it out a level, and at the
+    // first level ends it; Tab / ⇧Tab nest; ← right after the marker goes to the line above;
     // ↩ at the end of a heading starts a Body line. Returns whether the command was handled.
     func command(_ sel: Selector) -> Bool {
         let sr = text.selectedRange()
-        guard sr.length == 0 else { return false }
-        guard let li = listItem(at: sr.location) else { return codeFence(sel, sr) || headingReturn(sel, sr) }
-        let ns = text.string as NSString
-        let content = ns.substring(with: NSRange(location: li.para.location + li.marker, length: li.para.length - li.marker))
-            .trimmingCharacters(in: .newlines)
         switch sel {
-        case #selector(NSResponder.insertNewline(_:)):
-            if content.isEmpty { list(li.list.markerFormat); return true }
-            let current = ns.substring(with: NSRange(location: li.para.location, length: li.marker))
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\t.)"))
-            var attrs = text.typingAttributes
-            attrs[.paragraphStyle] = storage.attribute(.paragraphStyle, at: li.para.location, effectiveRange: nil)
-            text.insertText(NSAttributedString(string: "\n\t\(li.list.marker(forItemNumber: (Int(current) ?? 0) + 1))\t", attributes: attrs),
-                            replacementRange: sr)
-            return true
-        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
-            nest(li, deeper: sel == #selector(NSResponder.insertTab(_:)))
-            return true
-        case #selector(NSResponder.deleteBackward(_:)) where li.marker > 0 && sr.location == li.para.location + li.marker:
-            list(li.list.markerFormat)
+        case #selector(NSResponder.insertTab(_:)): if nest(deeper: true) { return true }
+        case #selector(NSResponder.insertBacktab(_:)): if nest(deeper: false) { return true }
+        default: break
+        }
+        let newline = sel == #selector(NSResponder.insertNewline(_:)) || sel == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:))
+        guard sr.length == 0 else { return newline && intercept(sr, "\n") }
+        guard let li = listItem(at: sr.location) else { return codeFence(sel, sr) || headingReturn(sel, sr) }
+        let ns = text.string as NSString, start = li.para.location + li.marker
+        let content = ns.substring(with: NSRange(location: start, length: li.para.length - li.marker))
+            .trimmingCharacters(in: .newlines)
+        if newline { return content.isEmpty ? outdent(li) : intercept(sr, "\n") }
+        let decomposing = sel == #selector(NSResponder.deleteBackwardByDecomposingPreviousCharacter(_:))
+        switch sel {
+        case #selector(NSResponder.deleteBackward(_:)), #selector(NSResponder.deleteBackwardByDecomposingPreviousCharacter(_:)):
+            if sr.location == start { return outdent(li) }
+            // Deleting an item's only character ourselves: on the note's last line, AppKit's own list handling drops the
+            // marker and keeps the character.
+            let last = ns.rangeOfComposedCharacterSequence(at: sr.location - 1), c = ns.substring(with: last)
+            guard c == content, !decomposing || last.length == 1 else { return false }
+            let left = decomposing ? String(String.UnicodeScalarView(c.decomposedStringWithCanonicalMapping.unicodeScalars.dropLast())) : ""  // ⌃⌫: é → e
+            return put(NSAttributedString(string: left, attributes: storage.attributes(at: last.location, effectiveRange: nil)), in: last,
+                       select: NSRange(location: last.location + (left as NSString).length, length: 0))
+        case #selector(NSResponder.deleteWordBackward(_:)), #selector(NSResponder.deleteToBeginningOfLine(_:)), #selector(NSResponder.deleteToBeginningOfParagraph(_:)):
+            return sr.location == start && outdent(li)
+        case #selector(NSResponder.transpose(_:)):
+            return sr.location == start || (content as NSString).length < 2  // would swap with the marker
+        case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveWordLeft(_:)), #selector(NSResponder.moveRight(_:)), #selector(NSResponder.moveWordRight(_:)),
+             #selector(NSResponder.moveBackward(_:)), #selector(NSResponder.moveWordBackward(_:)):
+            let forward = [#selector(NSResponder.moveRight(_:)), #selector(NSResponder.moveWordRight(_:))].contains(sel)
+            let back = sel == #selector(NSResponder.moveBackward(_:)) || sel == #selector(NSResponder.moveWordBackward(_:)) || forward == Notes.isRTL(content)
+            guard back, sr.location == start else { return false }
+            if li.para.location > 0 { text.setSelectedRange(NSRange(location: li.para.location - 1, length: 0)) }
             return true
         default:
             return false
         }
+    }
+
+    private func outdent(_ li: (para: NSRange, marker: Int, list: NSTextList)) -> Bool {
+        let ps = storage.attribute(.paragraphStyle, at: li.para.location, effectiveRange: nil) as? NSParagraphStyle
+        if ps?.textLists.count ?? 0 > 1 { return nest(deeper: false) }
+        list(li.list.markerFormat)
+        return true
     }
 
     func headingReturn(_ sel: Selector, _ sr: NSRange) -> Bool {
@@ -275,15 +460,13 @@ final class Editor {
         if !b.string.hasSuffix("\n") {  // last line has no newline: move it over
             b.append(a.attributedSubstring(from: NSRange(location: a.length - 1, length: 1)))
             a.deleteCharacters(in: NSRange(location: a.length - 1, length: 1))
+            if b.length == 1 { b.addAttribute(.paragraphStyle, value: Notes.paragraph, range: NSRange(location: 0, length: 1)) }  // an empty line, not one of a's list
         }
         let whole = NSUnionRange(first, second)
         let offset = text.selectedRange().location - cur.location
         let out = NSMutableAttributedString(attributedString: b)
         out.append(a)
-        guard text.shouldChangeText(in: whole, replacementString: out.string) else { return }
-        storage.replaceCharacters(in: whole, with: out)
-        text.didChangeText()
-        text.setSelectedRange(NSRange(location: (up ? first.location : first.location + b.length) + offset, length: 0))
+        put(out, in: whole, select: NSRange(location: (up ? first.location : first.location + b.length) + offset, length: 0))
         renumber()
     }
 

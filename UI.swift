@@ -32,6 +32,7 @@ struct Item {
     var divider = false
     var header = false
     var body = ""  // searched, not shown; a matching excerpt replaces the subtitle
+    var folded = ""  // `body` through Notes.fold, so searching it is a plain byte search
     var id = ""  // the note a row stands for (notes list), for actions on it
     var run: () -> Void = {}
 }
@@ -360,9 +361,9 @@ final class Switcher: NSView, NSTableViewDataSource, NSTableViewDelegate, NSText
         filter()
     }
 
-    func update(_ items: [Item]) {  // refresh in place, keeping the query
+    func update(_ items: [Item], select id: String?) {  // refresh in place, keeping the query and selection
         all = items
-        filter()
+        filter(select: id)
     }
 
     func select(id: String) {
@@ -384,21 +385,29 @@ final class Switcher: NSView, NSTableViewDataSource, NSTableViewDelegate, NSText
 
     func ok(_ r: Int) -> Bool { shown.indices.contains(r) && !shown[r].divider && !shown[r].header && shown[r].enabled }
 
+    // Rows that appear or scroll under a resting mouse also report "entered"; only a mouse that moved since may select.
+    var restingMouse = NSPoint.zero
+    func hover(_ r: Int) {
+        guard NSEvent.mouseLocation != restingMouse, ok(r), table.selectedRow != r else { return }
+        table.selectRowIndexes([r], byExtendingSelection: false)
+    }
+
     func select(_ r: Int) {
+        restingMouse = NSEvent.mouseLocation
         table.selectRowIndexes([r], byExtendingSelection: false)
         table.scrollRowToVisible(r)
     }
 
-    func filter() {
+    func filter(select id: String? = nil) {
         let q = field.stringValue
         if q.isEmpty {
             shown = all
         } else {  // title prefix, then title, then content matches
-            let words = q.split(separator: " ").map(String.init)
+            let words = q.split(separator: " ").map(String.init), folded = words.map(Notes.fold)
             let hits: [Item] = all.compactMap { n in
                 let head = n.title + " " + n.subtitle
                 guard !n.divider, !n.header,
-                      words.allSatisfy({ head.localizedStandardContains($0) || n.body.localizedStandardContains($0) }) else { return nil }
+                      zip(words, folded).allSatisfy({ head.localizedStandardContains($0) || n.folded.range(of: $1, options: .literal) != nil }) else { return nil }
                 var m = n
                 if !words.allSatisfy({ head.localizedStandardContains($0) }),
                    let w = words.first(where: { !head.localizedStandardContains($0) }), let s = excerpt(n.body, w) { m.subtitle = s }
@@ -410,7 +419,8 @@ final class Switcher: NSView, NSTableViewDataSource, NSTableViewDelegate, NSText
                 + hits.filter { !$0.title.localizedStandardContains(q) }
         }
         table.reloadData()
-        if let first = shown.indices.first(where: ok) { select(first) }
+        let keep = id.flatMap { id in shown.firstIndex { !id.isEmpty && $0.id == id } }
+        if let r = keep ?? shown.indices.first(where: ok) { select(r) }
         empty.isHidden = !shown.isEmpty
         empty.stringValue = onEmpty == nil ? "No results" : q.isEmpty ? "No notes yet — ↵ creates one" : "No results — ↵ creates “\(q)”"
         let rows = shown.reduce(CGFloat(0)) { $0 + height($1) }
@@ -464,7 +474,7 @@ final class Switcher: NSView, NSTableViewDataSource, NSTableViewDelegate, NSText
 
     func tableView(_ t: NSTableView, rowViewForRow r: Int) -> NSTableRowView? {
         let v = RowView()
-        v.onHover = { [unowned self] in if ok(r) && table.selectedRow != r { table.selectRowIndexes([r], byExtendingSelection: false) } }
+        v.onHover = { [unowned self] in hover(r) }
         return v
     }
 
